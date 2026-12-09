@@ -93,4 +93,5 @@ def test_bare_ground_fails_pasture_test():
 def test_move_status_window():
     assert rules._move_status(150, 170, 200) == "too early"
     assert rules._move_status(165, 170, 200) == "on time"  # within the 8-day tolerance
-    assert rules._move_status(205, 170, 200) == "too late"
+    assert rules._move_status(205, 170, 200) == "on time"  # within tolerance after the peak composite
+    assert rules._move_status(215, 170, 200) == "too late"

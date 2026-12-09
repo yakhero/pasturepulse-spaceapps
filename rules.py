@@ -231,9 +231,10 @@ def is_pasture(m):
 def calibration_table(modis, snow=None):
     """Known-answer checks: does the satellite see what we know is on the ground?"""
     expect = {
-        "lower": ("Village and valley floor, 3,113 m", "Little winter snow; low NDVI (dry valley, small irrigated fields)"),
-        "upper_a": ("Shuwerth pasture, 4,735 m", "Snow most of the year; the greenest of the three in summer"),
-        "upper_b": ("Gravel terrace (checked on Google Earth)", "Bare ground: should FAIL the pasture test"),
+        "lower": ("Village fields, 3,174 m", "Little snow after March; green in summer (irrigated)"),
+        "upper_a": ("Shuwerth north, 4,681 m", "Snow most of the year; green in July-August"),
+        "upper_b": ("Shuwerth pass area, 4,725 m", "Like block A, a little less green"),
+        "bare": ("Gravel terrace (bare-ground control)", "Bare ground: must FAIL the pasture test"),
     }
     rows = []
     for pid, m in modis.items():
@@ -306,7 +307,7 @@ def _move_status(move_doy, ready, peak):
     tol = val("timing_tolerance_days")
     if move_doy < ready - tol:
         return "too early"
-    if move_doy > peak:
+    if move_doy > peak + tol:  # composite dates mark the start of a 16-day period: allow the same tolerance
         return "too late"
     return "on time"
 
@@ -345,8 +346,8 @@ def compare_strategies(w_lower, m_a, m_b, snow_a=None):
             "timed_move": timed_up,
             "calendar_status": _move_status(cal_up, ready, t["peak"]),
             "timed_status": _move_status(timed_up, ready, t["peak"]),
-            "calendar_days_off": int(max(0, ready - cal_up) + max(0, cal_up - t["peak"])),
-            "timed_days_off": int(max(0, ready - timed_up) + max(0, timed_up - t["peak"])),
+            "calendar_days_off": int(max(0, ready - cal_up) + max(0, cal_up - t["peak"] - val("timing_tolerance_days"))),
+            "timed_days_off": int(max(0, ready - timed_up) + max(0, timed_up - t["peak"] - val("timing_tolerance_days"))),
             "heat_days_lower_calendar": heat_days(w_lower, y, 121, cal_up),
             "heat_days_lower_timed": heat_days(w_lower, y, 121, max(121, timed_up)),
         }

@@ -21,17 +21,16 @@ st.set_page_config(page_title="PasturePulse", layout="wide")
 @st.cache_data
 def load():
     out = {}
-    for p in config.PASTURES:
+    for p in config.PASTURES + config.CONTROLS:
         wf, mf, meta = DATA / f"{p['id']}_weather.csv", DATA / f"{p['id']}_modis.csv", DATA / f"{p['id']}_power_meta.json"
-        if not (wf.exists() and mf.exists()):
+        if not mf.exists() or (p in config.PASTURES and not wf.exists()):
             return None
-        grid = json.loads(meta.read_text()).get("grid_elevation_m") if meta.exists() else None
-        w = pd.read_csv(wf, index_col="date", parse_dates=True)
-        out[p["id"]] = {
-            "w": rules.prepare_weather(w, grid, p["elevation_m"]),
-            "m": rules.prepare_modis(pd.read_csv(mf)),
-            "grid_elev": grid,
-        }
+        d = {"m": rules.prepare_modis(pd.read_csv(mf))}
+        if wf.exists():
+            grid = json.loads(meta.read_text()).get("grid_elevation_m") if meta.exists() else None
+            d["w"] = rules.prepare_weather(pd.read_csv(wf, index_col="date", parse_dates=True), grid, p["elevation_m"])
+            d["grid_elev"] = grid
+        out[p["id"]] = d
     snow_file = DATA / "mod10a1_snow.csv"
     snow = rules.prepare_snow(pd.read_csv(snow_file)) if snow_file.exists() else None
     return out, snow
@@ -39,7 +38,7 @@ def load():
 
 loaded = load()
 data, snow = loaded if loaded else (None, None)
-P = {p["id"]: p for p in config.PASTURES}
+P = {p["id"]: p for p in config.PASTURES + config.CONTROLS}
 
 st.title("PasturePulse")
 st.caption(f"Grazing-rotation decision support for yak herders in {config.VALLEY}, Gilgit-Baltistan, built on NASA MODIS and NASA POWER data. "
@@ -54,7 +53,7 @@ with st.sidebar:
     as_of = st.date_input("Advice as of", value=date(2025, 6, 10), min_value=date(2006, 1, 1), max_value=date.today())
     herd_on = st.radio("Where is the herd now?", ["lower", "upper"], format_func=lambda x: "Lower (spring) pasture" if x == "lower" else "Upper (summer) pasture")
     goal = st.selectbox("Herder's main goal", ["Right timing", "Less heat stress", "Protect pasture cover", "Least effort"])
-    st.caption("Pasture coordinates are approximate until replaced with surveyed points.")
+    st.caption("Pasture boxes are the greenest 2 km boxes found by satellite, not yet confirmed by herders.")
 
 w_low, m_a, m_b = data["lower"]["w"], data["upper_a"]["m"], data["upper_b"]["m"]
 
@@ -64,9 +63,13 @@ cal = rules.calibration_table({pid: data[pid]["m"] for pid in data}, snow)
 st.dataframe(cal, hide_index=True, width="stretch")
 st.caption(f"Pasture test: June-August mean NDVI at least {config.val('pasture_min_summer_ndvi')} "
            f"({config.src('pasture_min_summer_ndvi')}). Snow columns: share of each ~2 km box under snow, daily MODIS (MOD10A1), 2001-2025.")
-bad = [P[pid]["name"] for pid in data if not rules.is_pasture(data[pid]["m"])]
+bad = [P[p["id"]]["name"] for p in config.PASTURES if not rules.is_pasture(data[p["id"]]["m"])]
+if all(not rules.is_pasture(data[c["id"]]["m"]) for c in config.CONTROLS):
+    st.success("The bare-ground control fails the pasture test, as it should.")
+else:
+    st.error("Calibration problem: the bare-ground control passes the pasture test.")
 if bad:
-    st.warning("These boxes fail the pasture test, so their forage signals are not meaningful until the coordinates are moved onto grazing land: " + "; ".join(bad))
+    st.warning("These boxes fail the pasture test, so their forage signals are not meaningful: " + "; ".join(bad))
 
 # ---------------- strategies ----------------
 st.header("2. Compare rotation strategies (2001-2025)")
@@ -91,7 +94,7 @@ else:
                         f"and before the grass peaked (median {d(s['peak_median_doy'])}).",
             "Benefits": "Familiar, no coordination cost, and already well timed in most years.",
             "Information gaps": "Actual move dates per family; how far the calendar already flexes in late years.",
-            "Risks for local review": "Late-snow years (2009, 2019 in this record) when 30 June is too early.",
+            "Risks for local review": "A very late-snow year (2009 came within a week) or a very early peak could make 30 June wrong.",
         },
         "2. Climate-timed": {
             "Rule": "Move up once the upper pasture is snow-free and greening, as soon as a satellite composite shows it (16-day data delay included).",
@@ -164,7 +167,7 @@ for key, pasture, rule in msgs:
 st.header("5. Evidence behind today's signals")
 c1, c2 = st.columns(2)
 with c1:
-    pid = st.selectbox("Pasture", list(P), format_func=lambda x: P[x]["name"])
+    pid = st.selectbox("Site", list(P), format_func=lambda x: P[x]["name"])
     m = data[pid]["m"]
     base = m[m["year"] < as_of.year].groupby("doy")["ndvi"].agg(["min", "mean", "max"])
     cur = m[(m["year"] == as_of.year) & (m["date"] <= pd.Timestamp(as_of))].set_index("doy")["ndvi"].rename(f"{as_of.year}")

@@ -13,14 +13,16 @@ D = "data"
 P = {p["id"]: p for p in config.PASTURES}
 g = json.load(open(f"{D}/lower_power_meta.json"))["grid_elevation_m"]
 w = rules.prepare_weather(pd.read_csv(f"{D}/lower_weather.csv", index_col="date", parse_dates=True), g, P["lower"]["elevation_m"])
-m_a = rules.prepare_modis(pd.read_csv(f"{D}/upper_a_modis.csv"))
+m_a = rules.prepare_modis(pd.read_csv(f"{D}/upper_a_modis.csv"))  # Shuwerth north, from import_ee.py
 m_b = rules.prepare_modis(pd.read_csv(f"{D}/upper_b_modis.csv"))
 snow = rules.prepare_snow(pd.read_csv(f"{D}/mod10a1_snow.csv"))
 y, s = rules.compare_strategies(w, m_a, m_b, snow["upper_a"])
 
 to_date = lambda doy: pd.Timestamp("2001-01-01") + pd.to_timedelta(doy - 1, unit="D")
 fig, ax = plt.subplots(figsize=(11, 5.2), dpi=150)
-ax.fill_between(y["year"], to_date(y["ready"]), to_date(y["peak"]), color="#97BC62", alpha=0.35, label="Right window: pasture ready → grass peak")
+tol = int(config.val("timing_tolerance_days"))
+ax.fill_between(y["year"], to_date(y["ready"] - tol), to_date(y["peak"] + tol), color="#97BC62", alpha=0.18, label=f"Right window, ±{tol} days (half a 16-day composite)")
+ax.fill_between(y["year"], to_date(y["ready"]), to_date(y["peak"]), color="#97BC62", alpha=0.35, label="Pasture ready → grass peak")
 ax.plot(y["year"], to_date(y["ready"]), color="#2C5F2D", lw=2, marker="o", ms=4, label="Pasture ready (snow gone + greening)")
 ax.plot(y["year"], to_date(y["peak"]), color="#6b8f3a", lw=1.5, ls="--", label="Grass peak")
 ax.axhline(to_date(int(config.val("calendar_ascent_doy"))), color="#B85042", lw=2.2, label="Traditional move: 30 June")
@@ -32,8 +34,9 @@ for i, (_, r) in enumerate(miss.iterrows()):
                 xytext=(0, 16 if up else -20), textcoords="offset points", ha="center", fontsize=8.5, color="#B85042", fontweight="bold")
 ax.yaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
 ax.set_xlim(2000.5, 2025.5)
-ax.set_title(f"Shuwerth, Shimshal (4,735 m): the 30 June move was on time in {s['calendar_on_time_pct']}% of years, 2001–2025", fontsize=12, loc="left")
-ax.text(0, -0.13, "Snow-off: NASA MODIS MOD10A1 daily snow cover. Green-up and peak: MODIS MOD13Q1 NDVI (16-day). ~2 km box. PasturePulse.",
+n_ok = int(round(s['calendar_on_time_pct'] * s['years'] / 100))
+ax.set_title(f"Shuwerth, Shimshal (4,681 m): the traditional 30 June move fell in the right window in {n_ok} of {s['years']} years", fontsize=12, loc="left")
+ax.text(0, -0.13, "Snow-off: NASA MODIS MOD10A1 daily snow cover. Green-up and peak: MODIS MOD13Q1 NDVI (16-day composites, ±8 days). ~2 km box via Google Earth Engine. PasturePulse.",
         transform=ax.transAxes, fontsize=8, color="#555")
 ax.legend(loc="upper left", fontsize=8, frameon=False, ncol=2)
 ax.spines[["top", "right"]].set_visible(False)

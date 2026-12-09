@@ -4,8 +4,10 @@ Sources (no login needed):
   - NASA POWER daily point API: air temperature (T2M) and relative humidity (RH2M)
   - ORNL DAAC MODIS web service: MOD13Q1 NDVI and pixel reliability (250 m, 16-day)
 
-Usage:  python fetch.py            (all pastures)
-        python fetch.py upper_a    (one pasture)
+Usage:  python fetch.py                 (all sites)
+        python fetch.py upper_a         (one site)
+        python fetch.py --power-only    (weather only, about 1 minute; NDVI and snow come from
+                                         Google Earth Engine via import_ee.py)
 Safe to re-run: it only downloads what is missing.
 """
 
@@ -143,8 +145,12 @@ def fetch_modis(p):
 
 
 if __name__ == "__main__":
-    ids = sys.argv[1:] or [p["id"] for p in config.PASTURES]
-    for p in config.PASTURES:
+    args = sys.argv[1:]
+    power_only = "--power-only" in args
+    sites = config.PASTURES + config.CONTROLS
+    ids = [a for a in args if not a.startswith("--")] or [p["id"] for p in sites]
+    for p in sites:
         if p["id"] in ids:
             fetch_power(p)
-            fetch_modis(p)
+            if not power_only:
+                fetch_modis(p)
