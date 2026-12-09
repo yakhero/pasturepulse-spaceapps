@@ -49,6 +49,8 @@ PasturePulse is a grazing-rotation decision-support tool for yak herders in Shim
 6. **No significant trend.** Snow-off on block A: −3.1 days per decade (Mann-Kendall p = 0.61). Green-up and peak: no trend detectable at 16-day resolution.
 7. **Results depend on where the box is.** Moving block A by 3 km changed the peak date by about two weeks. Mapped pasture boundaries and herders' own move dates are the next step.
 
+8. **Herders' own map (first look).** Hameed et al. (2022, Fig. 2) show where Shimshal herders graze yaks. Digitised approximately from the figure (`earthengine/herder_areas_approx.js`, ~1 km error): spring yak areas lie north of the main valley (~36.45–36.52 N, 75.52–75.57 E, 36 km²); summer yak areas are a northern band (~36.48 N, 75.59 E, 71 km²) and a large zone east of Shimshal Pass (~36.40 N, 75.78 E, 109 km²). Block B overlaps the Pamir summer zone; block A sits in the green strip between the two summer zones; the "bare" control box overlaps the edge of the northern band. Averaged over the whole mapped areas, summer NDVI is only 0.07–0.12: the grass is in narrow strips within large areas of rock and scree. The authors' original polygons have been requested.
+
 ## Run it
 
 ```bash
