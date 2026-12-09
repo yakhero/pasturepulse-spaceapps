@@ -108,17 +108,17 @@ def heat_signal(w, as_of):
     }
     if not (recent["thi"] > val("thi_limit")).all() or len(recent) < val("heat_amber_days"):
         return Signal("Heat", "GREEN", f"THI not above {val('thi_limit')} for {val('heat_amber_days')} days in a row", inputs=inputs, thresholds=th)
-    doy = as_of.dayofyear
     hist = w[(w["year"] < as_of.year)]
-    diff = np.minimum(abs(hist["doy"] - doy), 365 - abs(hist["doy"] - doy))
-    window = hist.loc[diff <= val("heat_window_days"), "thi"].dropna()
     if hist["year"].nunique() < val("min_baseline_years"):
-        return Signal("Heat", "AMBER", "Above limit; too few past years to rank", inputs=inputs, thresholds=th)
-    p = float(np.percentile(window, val("heat_red_percentile")))
-    inputs["past-years 90th percentile THI"] = round(p, 2)
-    if today >= p:
-        return Signal("Heat", "RED", "Above limit for 3+ days and in the hottest 10% for this time of year", inputs=inputs, thresholds=th)
-    return Signal("Heat", "AMBER", "Above limit for 3+ days", inputs=inputs, thresholds=th)
+        return Signal("Heat", "AMBER", "Above the yak limit; too few past years to tell if this is unusual", inputs=inputs, thresholds=th)
+    pcts = []
+    for d in recent.index:
+        diff = np.minimum(abs(hist["doy"] - d.dayofyear), 365 - abs(hist["doy"] - d.dayofyear))
+        pcts.append(float(np.percentile(hist.loc[diff <= val("heat_window_days"), "thi"].dropna(), val("heat_red_percentile"))))
+    inputs["past-years 90th percentile THI (today)"] = round(pcts[-1], 2)
+    if all(float(t) >= p for t, p in zip(recent["thi"], pcts)):
+        return Signal("Heat", "RED", "Unusually hot: in the hottest 10% for this time of year for 3 days in a row", inputs=inputs, thresholds=th)
+    return Signal("Heat", "AMBER", "Above the yak limit, as on most summer days at this elevation (seasonal, no alert)", inputs=inputs, thresholds=th)
 
 
 def _latest_composite(m, as_of):
@@ -195,6 +195,63 @@ def migration_signal(m, as_of):
     return Signal("Migration", "AMBER", why, cause=cause, inputs=inputs, thresholds=th)
 
 
+
+# ---------------- daily snow (MOD10A1, via Earth Engine) ----------------
+def prepare_snow(df):
+    """Daily snow fraction per pasture from the Earth Engine export (columns id, date, valid, snow)."""
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"])
+    df["frac"] = df["snow"] / df["valid"].where(df["valid"] >= val("snow_min_valid"))
+    return {pid: g.set_index("date")["frac"].asfreq("D") for pid, g in df.groupby("id")}
+
+
+def daily_snow_off(frac, year):
+    """First day (from 1 March) when smoothed daily snow fraction drops below the snow-free
+    threshold and stays there for `snow_hold_days` days. None if not found or too little data."""
+    g = frac[str(year)]
+    if g.notna().sum() < 100:
+        return None
+    sm = g.interpolate(limit=20).rolling(15, center=True, min_periods=5).median()
+    sm = sm[(sm.index.dayofyear >= 60) & (sm.index.dayofyear <= 250)]
+    hold = int(val("snow_hold_days"))
+    run = (sm < val("snow_free_fraction")).astype(int).rolling(hold).sum().shift(-(hold - 1))
+    hit = run[run == hold]
+    return int(hit.index[0].dayofyear) if len(hit) else None
+
+
+def summer_ndvi(m):
+    return float(m[m["date"].dt.month.isin([6, 7, 8])]["ndvi"].mean())
+
+
+def is_pasture(m):
+    """Calibration rule: a site counts as grazing land only if its June-August mean NDVI clears the bar."""
+    return summer_ndvi(m) >= val("pasture_min_summer_ndvi")
+
+
+def calibration_table(modis, snow=None):
+    """Known-answer checks: does the satellite see what we know is on the ground?"""
+    expect = {
+        "lower": ("Village and valley floor, 3,113 m", "Little winter snow; low NDVI (dry valley, small irrigated fields)"),
+        "upper_a": ("Shuwerth pasture, 4,735 m", "Snow most of the year; the greenest of the three in summer"),
+        "upper_b": ("Gravel terrace (checked on Google Earth)", "Bare ground: should FAIL the pasture test"),
+    }
+    rows = []
+    for pid, m in modis.items():
+        sf = snow.get(pid) if snow else None
+        months = sf.groupby(sf.index.month).mean() if sf is not None else None
+        rows.append({
+            "site": pid,
+            "what it is": expect.get(pid, ("", ""))[0],
+            "expected": expect.get(pid, ("", ""))[1],
+            "summer NDVI": round(summer_ndvi(m), 3),
+            "peak NDVI": round(float(m["ndvi"].max()), 3),
+            "passes pasture test": is_pasture(m),
+            "Apr snow (daily)": None if months is None else round(float(months.get(4, np.nan)), 2),
+            "Jun snow (daily)": None if months is None else round(float(months.get(6, np.nan)), 2),
+        })
+    return pd.DataFrame(rows)
+
+
 # ---------------- per-year timing (for strategies) ----------------
 def year_timing(m, year):
     g = m[(m["year"] == year) & (m["doy"] >= 60) & (m["doy"] <= val("season_end_doy"))].reset_index(drop=True)
@@ -245,49 +302,77 @@ def peak_vci(m, year):
     return float(np.mean(vals)) if vals else np.nan
 
 
-def compare_strategies(w_lower, m_a, m_b):
-    """Yearly evidence for the three strategies. Returns (per-year table, summary dict)."""
+def _move_status(move_doy, ready, peak):
+    tol = val("timing_tolerance_days")
+    if move_doy < ready - tol:
+        return "too early"
+    if move_doy > peak:
+        return "too late"
+    return "on time"
+
+
+def compare_strategies(w_lower, m_a, m_b, snow_a=None):
+    """Yearly evidence for the three strategies. Returns (per-year table, summary dict).
+
+    Every strategy is judged by the same test: did the herd go up between the day the upper
+    pasture was really ready (snow gone AND grass greening) and the day the grass peaked?
+    - Snow-off comes from daily MODIS snow cover (MOD10A1) when available. It is a different
+      NASA product from the 16-day NDVI composites the climate-timed rule uses, so the timed
+      strategy is not judged against its own input.
+    - The climate-timed rule can only act once a 16-day composite is complete, so its move
+      date is the composite start + 16 days (the real data delay).
+    """
+    b_ok = is_pasture(m_b)
     rows = []
     for y in range(config.FIRST_YEAR, config.LAST_YEAR + 1):
         t = year_timing(m_a, y)
         if t is None:
             continue
-        cal_up = val("calendar_ascent_doy")
-        if cal_up < t["ready"] - 8:
-            cal_status = "too early"
-        elif cal_up > t["peak"]:
-            cal_status = "too late"
-        else:
-            cal_status = "on time"
-        va, vb = peak_vci(m_a, y), peak_vci(m_b, y)
-        rows.append(
-            {
-                **t,
-                "calendar_status": cal_status,
-                "calendar_days_off": int(max(0, t["ready"] - cal_up) + max(0, cal_up - t["peak"])),
-                "heat_days_lower_calendar": heat_days(w_lower, y, 121, cal_up),
-                "heat_days_lower_timed": heat_days(w_lower, y, 121, max(121, t["ready"])),
-                "vci_a": va,
-                "vci_b": vb,
-                "rest_block": "A" if (pd.notna(va) and pd.notna(vb) and va < vb) else "B",
-            }
-        )
+        snow_off = daily_snow_off(snow_a, y) if snow_a is not None else t["snow_off"]
+        if snow_off is None:
+            continue
+        ready = max(snow_off, t["greenup"])
+        cal_up = int(val("calendar_ascent_doy"))
+        timed_up = t["ready"] + 16
+        row = {
+            "year": y,
+            "snow_off": snow_off,
+            "snow_off_16day": t["snow_off"],
+            "greenup": t["greenup"],
+            "ready": ready,
+            "peak": t["peak"],
+            "calendar_move": cal_up,
+            "timed_move": timed_up,
+            "calendar_status": _move_status(cal_up, ready, t["peak"]),
+            "timed_status": _move_status(timed_up, ready, t["peak"]),
+            "calendar_days_off": int(max(0, ready - cal_up) + max(0, cal_up - t["peak"])),
+            "timed_days_off": int(max(0, ready - timed_up) + max(0, timed_up - t["peak"])),
+            "heat_days_lower_calendar": heat_days(w_lower, y, 121, cal_up),
+            "heat_days_lower_timed": heat_days(w_lower, y, 121, max(121, timed_up)),
+        }
+        if b_ok:
+            va, vb = peak_vci(m_a, y), peak_vci(m_b, y)
+            row.update({"vci_a": va, "vci_b": vb})
+        rows.append(row)
     df = pd.DataFrame(rows)
     if df.empty:
         return df, {}
-    lowcover = df.dropna(subset=["vci_a", "vci_b"])
-    s = {
-        "years": len(df),
-        "calendar_on_time_pct": round(100 * (df["calendar_status"] == "on time").mean()),
-        "calendar_too_early": int((df["calendar_status"] == "too early").sum()),
-        "calendar_too_late": int((df["calendar_status"] == "too late").sum()),
-        "calendar_mean_days_off": round(df["calendar_days_off"].mean(), 1),
-        "heat_days_calendar": round(df["heat_days_lower_calendar"].mean(), 1),
-        "heat_days_timed": round(df["heat_days_lower_timed"].mean(), 1),
-        "lowcover_years_always_a": int((lowcover["vci_a"] < val("vci_amber")).sum()),
-        "lowcover_years_rotated": int((np.maximum(lowcover["vci_a"], lowcover["vci_b"]) < val("vci_amber")).sum()),
-        "vci_years": len(lowcover),
-    }
+    s = {"years": len(df), "snow_source": "daily MOD10A1" if snow_a is not None else "16-day MOD13Q1 reliability band", "block_b_is_pasture": b_ok}
+    for k in ("calendar", "timed"):
+        s[f"{k}_on_time_pct"] = round(100 * (df[f"{k}_status"] == "on time").mean())
+        s[f"{k}_too_early"] = int((df[f"{k}_status"] == "too early").sum())
+        s[f"{k}_too_late"] = int((df[f"{k}_status"] == "too late").sum())
+        s[f"{k}_mean_days_off"] = round(float(df[f"{k}_days_off"].mean()), 1)
+    s["heat_days_calendar"] = round(float(df["heat_days_lower_calendar"].mean()), 1)
+    s["heat_days_timed"] = round(float(df["heat_days_lower_timed"].mean()), 1)
+    s["ready_median_doy"] = int(df["ready"].median())
+    s["ready_min_doy"], s["ready_max_doy"] = int(df["ready"].min()), int(df["ready"].max())
+    s["peak_median_doy"] = int(df["peak"].median())
+    if b_ok:
+        lc = df.dropna(subset=["vci_a", "vci_b"])
+        s["lowcover_years_always_a"] = int((lc["vci_a"] < val("vci_amber")).sum())
+        s["lowcover_years_rotated"] = int((np.maximum(lc["vci_a"], lc["vci_b"]) < val("vci_amber")).sum())
+        s["vci_years"] = len(lc)
     for k in ("snow_off", "greenup", "peak"):
         slope, p, n = sen_slope_mk(df["year"], df[k])
         s[f"{k}_trend_days_per_decade"] = None if np.isnan(slope) else round(10 * slope, 1)
@@ -295,8 +380,24 @@ def compare_strategies(w_lower, m_a, m_b):
     return df, s
 
 
+def trend_text(s, k):
+    """Plain-language trend. 16-day dates move in 16-day steps, so a zero slope means 'not detectable'."""
+    v, p = s.get(f"{k}_trend_days_per_decade"), s.get(f"{k}_trend_p")
+    if v is None:
+        return "not enough years"
+    coarse = k != "snow_off" or s.get("snow_source", "").startswith("16-day")
+    if p >= 0.05:
+        res = " at 16-day resolution" if coarse else ""
+        return f"no significant trend{res} ({v:+} days per decade, Mann-Kendall p = {p})"
+    return f"{v:+} days per decade (Mann-Kendall p = {p}, significant)"
+
+
 def rank_strategies(summary, goal):
-    """Transparent weighted ranking. Scores are 0-1 per criterion; weights depend on the goal."""
+    """Transparent weighted ranking on measured evidence only.
+
+    Timing is the measured on-time share for every strategy (no strategy gets a free 1.0).
+    Strategy 3 is ranked only if block B passed the pasture test; otherwise it is 'not tested'.
+    """
     weights = {
         "Right timing": {"timing": 0.6, "heat": 0.2, "cover": 0.1, "effort": 0.1},
         "Less heat stress": {"timing": 0.2, "heat": 0.6, "cover": 0.1, "effort": 0.1},
@@ -305,11 +406,21 @@ def rank_strategies(summary, goal):
     }[goal]
     hc, ht = summary["heat_days_calendar"], summary["heat_days_timed"]
     hmax = max(hc, ht, 1)
-    n = max(summary["vci_years"], 1)
+    b_ok = summary.get("block_b_is_pasture", False)
+    if b_ok:
+        n = max(summary["vci_years"], 1)
+        cover_a = 1 - summary["lowcover_years_always_a"] / n
+    else:
+        cover_a = None
     scores = {
-        "1. Existing calendar": {"timing": summary["calendar_on_time_pct"] / 100, "heat": 1 - hc / hmax, "cover": 1 - summary["lowcover_years_always_a"] / n, "effort": 1.0},
-        "2. Climate-timed": {"timing": 1.0, "heat": 1 - ht / hmax, "cover": 1 - summary["lowcover_years_always_a"] / n, "effort": 0.6},
-        "3. Climate-timed + rest-rotation": {"timing": 1.0, "heat": 1 - ht / hmax, "cover": 1 - summary["lowcover_years_rotated"] / n, "effort": 0.3},
+        "1. Existing calendar": {"timing": summary["calendar_on_time_pct"] / 100, "heat": 1 - hc / hmax, "cover": cover_a, "effort": 1.0},
+        "2. Climate-timed": {"timing": summary["timed_on_time_pct"] / 100, "heat": 1 - ht / hmax, "cover": cover_a, "effort": 0.6},
     }
-    total = {k: round(sum(weights[c] * v[c] for c in weights), 2) for k, v in scores.items()}
-    return sorted(total.items(), key=lambda kv: -kv[1]), weights, scores
+    if b_ok:
+        scores["3. Climate-timed + rest-rotation"] = {"timing": summary["timed_on_time_pct"] / 100, "heat": 1 - ht / hmax,
+                                                      "cover": 1 - summary["lowcover_years_rotated"] / n, "effort": 0.3}
+    used = {c: w for c, w in weights.items() if b_ok or c != "cover"}
+    tot_w = sum(used.values())
+    used = {c: w / tot_w for c, w in used.items()}
+    total = {k: round(sum(used[c] * v[c] for c in used), 2) for k, v in scores.items()}
+    return sorted(total.items(), key=lambda kv: -kv[1]), used, scores

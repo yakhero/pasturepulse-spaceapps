@@ -28,10 +28,10 @@ PASTURES = [
     },
     {
         "id": "upper_b",
-        "name": "Shuizherav",
+        "name": "Block B (placeholder: bare gravel terrace, fails the pasture test)",
         "short": "Shuizherav",
         "tier": "upper",
-        "lat": 36.470,  # ESTIMATE - check on Google Earth, move onto grassy ground
+        "lat": 36.470,  # Checked on Google Earth 15 Nov 2026: bare gravel at ~3,935 m. Replace with a grassy point.
         "lon": 75.540,  # ESTIMATE
         "elevation_m": 4300,  # ESTIMATE
     },
@@ -54,6 +54,10 @@ T = {
     "greenup_fraction": (0.30, "team default"),
     "stale_weather_days": (5, "team default"),
     "stale_ndvi_days": (24, "team default"),
+    "snow_min_valid": (0.5, "team default: use a day only if at least half the box is cloud-free"),
+    "snow_hold_days": (15, "team default: snow-free must last 15 days, so a short melt does not count"),
+    "timing_tolerance_days": (8, "team default: half a 16-day composite"),
+    "pasture_min_summer_ndvi": (0.15, "calibration: bare gravel site 0.09, Shuwerth pasture 0.19 (June-August mean)"),
     "season_start_doy": (90, "team default"),
     "season_end_doy": (300, "team default"),
     # Strategy 1: the traditional calendar. Replace with the village's real dates.

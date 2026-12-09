@@ -66,3 +66,31 @@ def test_sms_matches_cause_and_herd_location():
 def test_all_templates_fit_one_sms():
     for key in sms.TEMPLATES:
         assert len(sms.render(key, "oonchi charagah B")) <= 160
+
+
+def _snow_series(off_doy, year=2020):
+    idx = pd.date_range(f"{year}-01-01", f"{year}-12-31", freq="D")
+    return pd.Series(np.where(idx.dayofyear < off_doy, 0.9, 0.0), index=idx)
+
+
+def test_daily_snow_off_finds_melt_day():
+    assert abs(rules.daily_snow_off(_snow_series(150), 2020) - 150) <= 8
+
+
+def test_short_melt_does_not_count():
+    s = _snow_series(170)
+    s[(s.index.dayofyear >= 120) & (s.index.dayofyear < 127)] = 0.0  # one week of melt, then snow again
+    assert rules.daily_snow_off(s, 2020) > 160
+
+
+def test_bare_ground_fails_pasture_test():
+    dates = pd.date_range("2010-01-01", "2012-12-31", freq="16D")
+    bare = rules.prepare_modis(pd.DataFrame({"date": dates, "ndvi": 0.08}))
+    grass = rules.prepare_modis(pd.DataFrame({"date": dates, "ndvi": np.where(dates.month.isin([6, 7, 8]), 0.25, 0.05)}))
+    assert not rules.is_pasture(bare) and rules.is_pasture(grass)
+
+
+def test_move_status_window():
+    assert rules._move_status(150, 170, 200) == "too early"
+    assert rules._move_status(165, 170, 200) == "on time"  # within the 8-day tolerance
+    assert rules._move_status(205, 170, 200) == "too late"
